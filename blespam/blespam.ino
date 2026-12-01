@@ -2,7 +2,13 @@
  * BLE Popup Spam - Apple / Samsung / Windows Swift Pair / Fast Pair
  * ESP32-C3 SuperMini
  *
- * Serial @115200 reports every rejected call and a 5 s ok/fail counter.
+ * Boot self-test: starts one Apple packet on the public address and verifies
+ * the controller reports advertising active. LED reports the outcome.
+ *   1 slow blink  = healthy, spam running
+ *   2 fast blinks = BLE host never synced
+ *   3 fast blinks = controller will not start advertising
+ *   4 fast blinks = set_data rejected
+ * Serial @115200 carries the same information in detail.
  */
 
 #include <NimBLEDevice.h>
@@ -10,19 +16,18 @@
 #include <esp_random.h>
 #include <string.h>
 
-/* Declared here rather than relying on host/ble_hs.h being on the include
-   path. Both symbols are exported by the linked NimBLE host. */
 extern "C" {
 int ble_hs_id_set_rnd(const uint8_t *rand_addr);
 int ble_hs_synced(void);
 }
 
 /* ================= CONFIG ================= */
-#define CYCLE_MS        45     /* ms between packets                     */
-#define HOLD_CYCLES     1      /* repeat each packet N cycles (1 = off)  */
+#define CYCLE_MS        50
+#define HOLD_CYCLES     3      /* repeat each packet N cycles */
+#define SETTLE_MS       3      /* pause after adv_stop            */
 #define LED_PIN         8
-#define DIAG            1      /* 0 to silence serial logging            */
-#define RANDOMIZE_ADDR  1      /* 0 to always use the public address     */
+#define DIAG            1
+#define RANDOMIZE_ADDR  1      /* 0 to isolate the address path   */
 #define ENABLE_APPLE    1
 #define ENABLE_SAMSUNG  1
 #define ENABLE_WINDOWS  1
@@ -78,6 +83,17 @@ static uint8_t lastLen = 0;
 static uint8_t holdLeft = 0;
 static uint32_t g_ok = 0, g_fail = 0;
 
+/* ---------- LED ---------- */
+
+static void blink(uint8_t n, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t i = 0; i < n; i++) {
+    digitalWrite(LED_PIN, LOW);
+    delay(onMs);
+    digitalWrite(LED_PIN, HIGH);
+    if (i + 1 < n) delay(offMs);
+  }
+}
+
 /* ---------- radio ---------- */
 
 static bool advStart(uint8_t ownAddrType) {
@@ -87,11 +103,12 @@ static bool advStart(uint8_t ownAddrType) {
 
 static bool emit(const uint8_t *data, uint8_t len) {
   ble_gap_adv_stop();
+  if (SETTLE_MS) delay(SETTLE_MS);
 
 #if RANDOMIZE_ADDR
   uint8_t b[6];
   esp_fill_random(b, 6);
-  b[5] |= 0xC0;                        /* random static: top bits 11 */
+  b[5] |= 0xC0;
   int rc = ble_hs_id_set_rnd(b);
   if (rc && DIAG) Serial.printf("id_set_rnd rc=%d\n", rc);
 #endif
@@ -103,18 +120,17 @@ static bool emit(const uint8_t *data, uint8_t len) {
   }
 
 #if RANDOMIZE_ADDR
-  if (advStart(BLE_OWN_ADDR_RANDOM)) { g_ok++; return true; }
-  if (DIAG) Serial.println("random addr rejected, falling back to public");
+  if (advStart(BLE_OWN_ADDR_RANDOM) && ble_gap_adv_active()) { g_ok++; return true; }
+  if (DIAG) Serial.println("random addr rejected");
 #endif
 
-  if (advStart(BLE_OWN_ADDR_PUBLIC)) { g_ok++; return true; }
+  if (advStart(BLE_OWN_ADDR_PUBLIC) && ble_gap_adv_active()) { g_ok++; return true; }
 
   if (DIAG) Serial.println("adv_start failed on both address types");
   g_fail++;
   return false;
 }
 
-/* Sends a new packet and arms the hold counter. */
 static void transmit(const uint8_t *data, uint8_t len) {
   memcpy(lastBuf, data, len);
   lastLen = len;
@@ -122,17 +138,15 @@ static void transmit(const uint8_t *data, uint8_t len) {
   emit(lastBuf, lastLen);
 }
 
-/* ---------- packet builders ---------- */
-
 static void buildSwiftPair(const char *name) {
   uint8_t n = strlen(name);
-  if (n > 24) n = 24;                  /* 31 - 7 header bytes */
-  pktBuf[0] = 6 + n;                   /* type + company + 3 payload + name */
+  if (n > 24) n = 24;
+  pktBuf[0] = 6 + n;
   pktBuf[1] = 0xFF;
-  pktBuf[2] = 0x06; pktBuf[3] = 0x00;  /* Microsoft */
-  pktBuf[4] = 0x03;                    /* Swift Pair beacon ID */
-  pktBuf[5] = 0x00;                    /* sub-scenario: pairing over LE only */
-  pktBuf[6] = 0x80;                    /* reserved RSSI byte */
+  pktBuf[2] = 0x06; pktBuf[3] = 0x00;
+  pktBuf[4] = 0x03;
+  pktBuf[5] = 0x00;
+  pktBuf[6] = 0x80;
   memcpy(pktBuf + 7, name, n);
   transmit(pktBuf, 7 + n);
 }
@@ -145,30 +159,56 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, HIGH);
 
-  NimBLEDevice::init("");
+  Serial.println("\nboot");
+
+  NimBLEDevice::init("blespam");
   NimBLEDevice::setPower(TXP);
+  Serial.printf("init done, ctrl status %d\n", (int)esp_bt_controller_get_status());
 
   uint32_t t0 = millis();
   while (!ble_hs_synced()) {
     if (millis() - t0 > 5000) {
-      if (DIAG) Serial.println("host never synced, continuing anyway");
+      Serial.println("SELFTEST: host never synced");
+      blink(2, 80, 80);
       break;
     }
     delay(10);
   }
+  Serial.printf("synced=%d\n", ble_hs_synced());
 
   memset(&advParams, 0, sizeof(advParams));
   advParams.conn_mode   = BLE_GAP_CONN_MODE_NON;
   advParams.disc_mode   = BLE_GAP_DISC_MODE_GEN;
-  advParams.itvl_min    = 0x0020;      /* 20 ms */
-  advParams.itvl_max    = 0x0030;      /* 30 ms */
-  advParams.channel_map = 7;           /* all three channels */
-  advParams.high_duty_cycle = 0;
+  advParams.itvl_min    = 0x0020;
+  advParams.itvl_max    = 0x0030;
+  advParams.channel_map = 7;
 
-  if (DIAG) {
-    Serial.printf("ready, base addr %s\n",
-                  NimBLEDevice::getAddress().toString().c_str());
+  /* ---- self-test: public address, fixed packet ---- */
+  Serial.println("SELFTEST: starting");
+  ble_gap_adv_stop();
+  delay(SETTLE_MS);
+
+  if (ble_gap_adv_set_data(APPLE[0], 31) != 0) {
+    Serial.println("SELFTEST: set_data FAILED");
+    blink(4, 80, 80);
+  } else if (!advStart(BLE_OWN_ADDR_PUBLIC)) {
+    Serial.println("SELFTEST: adv_start FAILED");
+    blink(3, 80, 80);
+  } else {
+    delay(500);
+    Serial.printf("SELFTEST: adv_active=%d\n", ble_gap_adv_active());
+    if (!ble_gap_adv_active()) {
+      Serial.println("SELFTEST: not active");
+      blink(3, 80, 80);
+    } else {
+      Serial.println("SELFTEST: PASS - radio transmits");
+      blink(1, 400, 0);
+    }
   }
+  ble_gap_adv_stop();
+  delay(SETTLE_MS);
+
+  Serial.printf("base addr %s\n", NimBLEDevice::getAddress().toString().c_str());
 }
 
 void loop() {
