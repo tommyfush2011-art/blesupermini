@@ -23,7 +23,7 @@ jobs:
       - name: Install arduino-cli
         run: |
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
-            | BINDIR=/usr/local/bin sh
+            | BINDIR=/usr/local/bin sh -s 0.35.3
           arduino-cli version
 
       - name: Configure core + library
@@ -39,19 +39,32 @@ jobs:
         run: |
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=qio,FlashFreq=80,PartitionScheme=default,UploadSpeed=921600,DebugLevel=none" \
+            --warnings all \
             --output-dir out --export-binaries blespam
+
+      - name: Check artifacts
+        run: |
+          ls -la out/
+          for f in out/blespam.ino.bin \
+                   out/blespam.ino.bootloader.bin \
+                   out/blespam.ino.partitions.bin; do
+            test -s "$f" || { echo "missing $f"; exit 1; }
+          done
 
       - name: Merge into single flashable image
         run: |
-          pip install --quiet esptool
+          python3 -m pip install --quiet "esptool==4.7.3"
           BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name boot_app0.bin | head -1)
-          python -m esptool --chip esp32c3 merge_bin \
+          [ -n "$BOOT_APP0" ] || { echo "boot_app0.bin not found"; exit 1; }
+          python3 -m esptool --chip esp32c3 merge_bin \
             -o out/blespam-full.bin \
             --flash_mode qio --flash_freq 80m --flash_size 4MB \
             0x0 out/blespam.ino.bootloader.bin \
             0x8000 out/blespam.ino.partitions.bin \
             0xe000 "$BOOT_APP0" \
             0x10000 out/blespam.ino.bin
+          test -s out/blespam-full.bin
+          ls -la out/blespam-full.bin
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
