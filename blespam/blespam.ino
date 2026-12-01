@@ -7,11 +7,6 @@
 #include <esp_random.h>
 #include <string.h>
 
-extern "C" {
-#include "host/ble_hs.h"
-#include "host/ble_gap.h"
-}
-
 /* ================= CONFIG ================= */
 #define CYCLE_MS        45
 #define LED_PIN         8
@@ -64,23 +59,24 @@ static const char *NAMES[] = {
 };
 static const uint8_t NAME_COUNT = sizeof(NAMES) / sizeof(NAMES[0]);
 
-static ble_gap_adv_params advParams;
+static NimBLEAdvertisementData advData;
+static NimBLEAddress randAddr;
 static uint8_t pktBuf[31];
 
-static void setRandomAddr() {
-  ble_addr_t a;
-  esp_fill_random(a.val, 6);
-  a.val[5] |= 0xC0;
-  a.type = BLE_ADDR_RANDOM;
-  ble_hs_id_set_rnd(a.val);
-}
-
 static void emit(const uint8_t *data, uint8_t len) {
-  ble_gap_adv_stop();
-  setRandomAddr();
-  if (ble_gap_adv_set_data(data, len) != 0) return;
-  ble_gap_adv_start(BLE_OWN_ADDR_RANDOM, NULL, BLE_HS_FOREVER,
-                    &advParams, NULL, NULL);
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->stop();
+
+  advData = NimBLEAdvertisementData();
+  if (!advData.addData((const char *)data, len)) return;
+  adv->setAdvertisementData(advData);
+
+  uint8_t b[6];
+  esp_fill_random(b, 6);
+  b[5] |= 0xC0;                       // random static
+  randAddr = NimBLEAddress(b, BLE_ADDR_RANDOM);
+
+  adv->start(0, &randAddr, false);    // duration 0 = forever, not connectable
 }
 
 static void buildSwiftPair(const char *name) {
@@ -105,13 +101,6 @@ void setup() {
 
   NimBLEDevice::init("");
   NimBLEDevice::setPower(TXP);
-
-  memset(&advParams, 0, sizeof(advParams));
-  advParams.conn_mode  = BLE_GAP_CONN_MODE_NON;
-  advParams.disc_mode  = BLE_GAP_DISC_MODE_GEN;
-  advParams.itvl_min   = BLE_GAP_ADV_FAST_INTERVAL1_MIN;
-  advParams.itvl_max   = BLE_GAP_ADV_FAST_INTERVAL1_MAX;
-  advParams.channel_map = 7;
 
   Serial.println("BLE spam running");
 }
