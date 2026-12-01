@@ -7,6 +7,18 @@
 #include <esp_random.h>
 #include <string.h>
 
+/* ble_hs_id_set_rnd lives in ble_hs.h, which isn't on the sketch include
+   path on this core/lib combo. Declare it; the symbol is linked regardless. */
+extern "C" int ble_hs_id_set_rnd(const uint8_t *rand_addr);
+
+/* numeric equivalents so we don't depend on any NimBLE macro being visible */
+#define ADV_FOREVER      0x7FFFFFFF
+#define OWN_ADDR_RANDOM  0x01
+#define CONN_MODE_NON    0x00
+#define DISC_MODE_GEN    0x02
+#define ITVL_FAST_MIN    0x0020   // 20 ms
+#define ITVL_FAST_MAX    0x0030   // 30 ms
+
 /* ================= CONFIG ================= */
 #define CYCLE_MS        45
 #define LED_PIN         8
@@ -59,24 +71,21 @@ static const char *NAMES[] = {
 };
 static const uint8_t NAME_COUNT = sizeof(NAMES) / sizeof(NAMES[0]);
 
-static NimBLEAdvertisementData advData;
-static NimBLEAddress randAddr;
+static ble_gap_adv_params advParams;
 static uint8_t pktBuf[31];
 
 static void emit(const uint8_t *data, uint8_t len) {
-  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
-  adv->stop();
-
-  advData = NimBLEAdvertisementData();
-  if (!advData.addData((const char *)data, len)) return;
-  adv->setAdvertisementData(advData);
+  ble_gap_adv_stop();
 
   uint8_t b[6];
   esp_fill_random(b, 6);
-  b[5] |= 0xC0;                       // random static
-  randAddr = NimBLEAddress(b, BLE_ADDR_RANDOM);
+  b[5] |= 0xC0;                     // random static address
+  ble_hs_id_set_rnd(b);
 
-  adv->start(0, &randAddr, false);    // duration 0 = forever, not connectable
+  if (ble_gap_adv_set_data(data, len) != 0) return;
+
+  ble_gap_adv_start(OWN_ADDR_RANDOM, NULL, ADV_FOREVER,
+                    &advParams, NULL, NULL);
 }
 
 static void buildSwiftPair(const char *name) {
@@ -101,6 +110,14 @@ void setup() {
 
   NimBLEDevice::init("");
   NimBLEDevice::setPower(TXP);
+  delay(300);                       // let the host finish syncing
+
+  memset(&advParams, 0, sizeof(advParams));
+  advParams.conn_mode   = CONN_MODE_NON;
+  advParams.disc_mode   = DISC_MODE_GEN;
+  advParams.itvl_min    = ITVL_FAST_MIN;
+  advParams.itvl_max    = ITVL_FAST_MAX;
+  advParams.channel_map = 7;
 
   Serial.println("BLE spam running");
 }
