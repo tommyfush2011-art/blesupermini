@@ -53,28 +53,30 @@ jobs:
 
       - name: Merge into single flashable image
         run: |
+          mkdir -p dist
           python3 -m pip install --quiet "esptool==4.7.3"
           BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name boot_app0.bin | head -1)
           [ -n "$BOOT_APP0" ] || { echo "boot_app0.bin not found"; exit 1; }
           python3 -m esptool --chip esp32c3 merge_bin \
-            -o out/blespam-full.bin \
+            -o dist/blespam-esp32c3-full.bin \
             --flash_mode qio --flash_freq 80m --flash_size 4MB \
             0x0 out/blespam.ino.bootloader.bin \
             0x8000 out/blespam.ino.partitions.bin \
             0xe000 "$BOOT_APP0" \
             0x10000 out/blespam.ino.bin
-          test -s out/blespam-full.bin
-          ls -la out/blespam-full.bin
+          test -s dist/blespam-esp32c3-full.bin
+          ls -la dist/
 
-      - name: Upload artifact
+      - name: Upload single image
         uses: actions/upload-artifact@v4
         with:
-          name: blespam-firmware
-          path: out/
+          name: blespam-esp32c3-full
+          path: dist/blespam-esp32c3-full.bin
+          if-no-files-found: error
           retention-days: 30
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/blespam-full.bin
+          files: dist/blespam-esp32c3-full.bin
