@@ -17,17 +17,20 @@ jobs:
 
       - name: Free disk space
         run: |
+          set -euo pipefail
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
 
       - name: Install arduino-cli
         run: |
+          set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
             | BINDIR=/usr/local/bin sh -s 0.35.3
           arduino-cli version
 
       - name: Configure core + library
         run: |
+          set -euo pipefail
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls \
             https://espressif.github.io/arduino-esp32/package_esp32_index.json
@@ -37,6 +40,7 @@ jobs:
 
       - name: Compile
         run: |
+          set -euo pipefail
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=qio,FlashFreq=80,PartitionScheme=default,UploadSpeed=921600,DebugLevel=none" \
             --warnings all \
@@ -44,15 +48,18 @@ jobs:
 
       - name: Check artifacts
         run: |
+          set -euo pipefail
           ls -la out/
           for f in out/blespam.ino.bin \
                    out/blespam.ino.bootloader.bin \
                    out/blespam.ino.partitions.bin; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
+          stat -c '%n %s bytes' out/*.bin
 
       - name: Merge into single flashable image
         run: |
+          set -euo pipefail
           mkdir -p dist
           python3 -m pip install --quiet "esptool>=4.8,<5"
           python3 -m esptool version
