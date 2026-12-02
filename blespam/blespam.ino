@@ -2,13 +2,16 @@
  * BLE Popup Spam - Apple / Samsung / Windows Swift Pair / Fast Pair
  * ESP32-C3 SuperMini
  *
- * Boot self-test: starts one Apple packet on the public address and verifies
+ * Boot self-test: emits one Apple packet on the public address and verifies
  * the controller reports advertising active. LED reports the outcome.
  *   1 slow blink  = healthy, spam running
  *   2 fast blinks = BLE host never synced
  *   3 fast blinks = controller will not start advertising
  *   4 fast blinks = set_data rejected
  * Serial @115200 carries the same information in detail.
+ *
+ * GPIO8 on the SuperMini is a WS2812 RGB LED on current boards and a plain
+ * active-low LED on older ones. Auto-detected; override with LED_IS_RGB 0/1.
  */
 
 #include <NimBLEDevice.h>
@@ -19,14 +22,15 @@
 extern "C" {
 int ble_hs_id_set_rnd(const uint8_t *rand_addr);
 int ble_hs_synced(void);
+int ble_hs_util_ensure_addr(int prefer_random);
 }
 
 /* ================= CONFIG ================= */
-#define CYCLE_MS        50
-#define HOLD_CYCLES     3      /* repeat each packet N cycles */
-#define SETTLE_MS       3      /* pause after adv_stop            */
+#define CYCLE_MS        25
+#define HOLD_CYCLES     2      /* repeat each packet N cycles */
 #define LED_PIN         8
 #define DIAG            1
+#define SELFTEST        1
 #define RANDOMIZE_ADDR  1      /* 0 to isolate the address path   */
 #define ENABLE_APPLE    1
 #define ENABLE_SAMSUNG  1
@@ -34,47 +38,44 @@ int ble_hs_synced(void);
 #define ENABLE_FASTPAIR 1
 /* ========================================== */
 
+#if !ENABLE_APPLE && !ENABLE_SAMSUNG && !ENABLE_WINDOWS && !ENABLE_FASTPAIR
+#error "enable at least one packet family"
+#endif
+
 static const esp_power_level_t TXP = ESP_PWR_LVL_P9;
 
-static const uint8_t APPLE[][31] = {
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x02,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x0E,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x0F,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x13,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x14,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x0A,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x0B,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x0C,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x10,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x11,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x12,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x06,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x09,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x01,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x03,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x4C,0x00,0x07,0x19,0x07,0x16,0x20,0x02,0x1A,0x5B,0x8C,0x6E,0x1E,0x1E,0x0D,0x1F,0x3C,0x3D,0x5A,0x5B,0x5C,0,0,0,0,0,0,0,0},
-};
+/* ---------- LED ---------- */
 
-static const uint8_t SAMSUNG[][31] = {
-  {0x1E,0xFF,0x75,0x00,0x01,0x00,0x02,0x00,0x01,0x01,0xFF,0x00,0x00,0x43,0x02,0x0F,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x75,0x00,0x01,0x00,0x02,0x00,0x01,0x01,0xFF,0x00,0x00,0x43,0x03,0x0F,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x75,0x00,0x01,0x00,0x02,0x00,0x01,0x01,0xFF,0x00,0x00,0x43,0x04,0x0F,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-  {0x1E,0xFF,0x75,0x00,0x01,0x00,0x02,0x00,0x01,0x01,0xFF,0x00,0x00,0x43,0x05,0x0F,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
-};
+#ifndef LED_IS_RGB
+  #if defined(RGB_BUILTIN) && (RGB_BUILTIN == LED_PIN)
+    #define LED_IS_RGB 1
+  #else
+    #define LED_IS_RGB 0
+  #endif
+#endif
+#ifndef RGB_BRIGHTNESS
+  #define RGB_BRIGHTNESS 64
+#endif
 
-static const uint8_t FASTPAIR[][7] = {
-  {0x06,0x16,0xFE,0x9F,0x00,0x00,0x06},
-  {0x06,0x16,0xFE,0x9F,0x05,0x82,0xFD},
-  {0x06,0x16,0xFE,0x9F,0x00,0xE2,0xE6},
-};
+static inline void ledWrite(bool on) {
+#if LED_IS_RGB
+  uint8_t v = on ? RGB_BRIGHTNESS : 0;
+  neopixelWrite(LED_PIN, v, v, v);
+#else
+  digitalWrite(LED_PIN, on ? LOW : HIGH);   /* active low */
+#endif
+}
 
-static const char *NAMES[] = {
-  "AirPods Pro", "Galaxy S25 Ultra", "JBL Flip 6", "MX Master 3S",
-  "Xbox Wireless Controller", "Bose QC45", "Pixel Buds Pro",
-  "Galaxy Buds3 Pro", "Beats Studio Pro", "Surface Pen",
-  "Apple TV 4K", "Sony WH-1000XM5", "DualSense", "Magic Keyboard"
-};
-static const uint8_t NAME_COUNT = sizeof(NAMES) / sizeof(NAMES[0]);
+static void blink(uint8_t n, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t i = 0; i < n; i++) {
+    ledWrite(true);
+    delay(onMs);
+    ledWrite(false);
+    if (i + 1 < n) delay(offMs);
+  }
+}
+
+/* ---------- radio ---------- */
 
 static ble_gap_adv_params advParams;
 static uint8_t pktBuf[31];
@@ -83,63 +84,76 @@ static uint8_t lastLen = 0;
 static uint8_t holdLeft = 0;
 static uint32_t g_ok = 0, g_fail = 0;
 
-/* ---------- LED ---------- */
-
-static void blink(uint8_t n, uint16_t onMs, uint16_t offMs) {
-  for (uint8_t i = 0; i < n; i++) {
-    digitalWrite(LED_PIN, LOW);
-    delay(onMs);
-    digitalWrite(LED_PIN, HIGH);
-    if (i + 1 < n) delay(offMs);
-  }
-}
-
-/* ---------- radio ---------- */
+enum EmitResult : uint8_t { EMIT_OK = 0, EMIT_SETDATA = 1, EMIT_START = 2 };
 
 static bool advStart(uint8_t ownAddrType) {
-  return ble_gap_adv_start(ownAddrType, NULL, BLE_HS_FOREVER,
-                           &advParams, NULL, NULL) == 0;
+  if (ble_gap_adv_start(ownAddrType, NULL, BLE_HS_FOREVER,
+                        &advParams, NULL, NULL) == 0) return true;
+  return ble_gap_adv_active() != 0;
 }
 
-static bool emit(const uint8_t *data, uint8_t len) {
+/* stop and wait for the controller to actually drop advertising */
+static bool advStop(void) {
   ble_gap_adv_stop();
-  if (SETTLE_MS) delay(SETTLE_MS);
+  uint32_t t0 = millis();
+  while (ble_gap_adv_active()) {
+    if (millis() - t0 > 20) return false;
+    delay(1);
+  }
+  return true;
+}
+
+static EmitResult emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
+  if (len == 0 || len > 31) return EMIT_SETDATA;
+
+  advStop();          /* set_data returns EBUSY while advertising */
 
 #if RANDOMIZE_ADDR
-  uint8_t b[6];
-  esp_fill_random(b, 6);
-  b[5] |= 0xC0;
-  int rc = ble_hs_id_set_rnd(b);
-  if (rc && DIAG) Serial.printf("id_set_rnd rc=%d\n", rc);
+  if (allowRandom) {
+    uint8_t b[6];
+    esp_fill_random(b, 6);
+    b[5] |= 0xC0;     /* non-resolvable private address */
+    if (ble_hs_id_set_rnd(b) != 0 && DIAG) Serial.println("id_set_rnd failed");
+  }
+#else
+  (void)allowRandom;
 #endif
 
-  if (ble_gap_adv_set_data(data, len) != 0) {
-    if (DIAG) Serial.printf("set_data failed len=%u\n", len);
+  int rc = ble_gap_adv_set_data(data, len);
+  if (rc != 0) {
+    advStop();        /* one retry after a hard stop */
+    rc = ble_gap_adv_set_data(data, len);
+  }
+  if (rc != 0) {
+    if (DIAG) Serial.printf("set_data rc=%d len=%u\n", rc, len);
     g_fail++;
-    return false;
+    return EMIT_SETDATA;
   }
 
 #if RANDOMIZE_ADDR
-  if (advStart(BLE_OWN_ADDR_RANDOM) && ble_gap_adv_active()) { g_ok++; return true; }
-  if (DIAG) Serial.println("random addr rejected");
+  if (allowRandom && advStart(BLE_OWN_ADDR_RANDOM)) { g_ok++; return EMIT_OK; }
 #endif
+  if (advStart(BLE_OWN_ADDR_PUBLIC)) { g_ok++; return EMIT_OK; }
 
-  if (advStart(BLE_OWN_ADDR_PUBLIC) && ble_gap_adv_active()) { g_ok++; return true; }
-
-  if (DIAG) Serial.println("adv_start failed on both address types");
+  if (DIAG) Serial.println("adv_start failed on all address types");
   g_fail++;
-  return false;
+  return EMIT_START;
 }
 
 static void transmit(const uint8_t *data, uint8_t len) {
   memcpy(lastBuf, data, len);
   lastLen = len;
+  if (emitEx(lastBuf, lastLen, true) != EMIT_OK &&
+      emitEx(lastBuf, lastLen, true) != EMIT_OK) {
+    holdLeft = 0;
+    return;
+  }
   holdLeft = HOLD_CYCLES > 1 ? (HOLD_CYCLES - 1) : 0;
-  emit(lastBuf, lastLen);
 }
 
 static void buildSwiftPair(const char *name) {
-  uint8_t n = strlen(name);
+  size_t n = strlen(name);
+  if (n == 0) return;
   if (n > 24) n = 24;
   pktBuf[0] = 6 + n;
   pktBuf[1] = 0xFF;
@@ -155,9 +169,10 @@ static void buildSwiftPair(const char *name) {
 
 void setup() {
   Serial.begin(115200);
-  delay(400);
+  delay(300);
+
   pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, HIGH);
+  ledWrite(false);
 
   Serial.println("\nboot");
 
@@ -165,50 +180,43 @@ void setup() {
   NimBLEDevice::setPower(TXP);
   Serial.printf("init done, ctrl status %d\n", (int)esp_bt_controller_get_status());
 
-  uint32_t t0 = millis();
   while (!ble_hs_synced()) {
-    if (millis() - t0 > 5000) {
-      Serial.println("SELFTEST: host never synced");
-      blink(2, 80, 80);
-      break;
-    }
-    delay(10);
+    Serial.println("waiting for host sync...");
+    for (uint16_t i = 0; i < 500 && !ble_hs_synced(); i++) delay(10);
   }
-  Serial.printf("synced=%d\n", ble_hs_synced());
+  Serial.println("host synced");
+
+  if (ble_hs_util_ensure_addr(0) != 0) Serial.println("ensure_addr failed");
+  Serial.printf("public addr %s\n", NimBLEDevice::getAddress().toString().c_str());
 
   memset(&advParams, 0, sizeof(advParams));
-  advParams.conn_mode   = BLE_GAP_CONN_MODE_NON;
-  advParams.disc_mode   = BLE_GAP_DISC_MODE_GEN;
-  advParams.itvl_min    = 0x0020;
-  advParams.itvl_max    = 0x0030;
-  advParams.channel_map = 7;
+  advParams.conn_mode    = BLE_GAP_CONN_MODE_NON;
+  advParams.disc_mode    = BLE_GAP_DISC_MODE_GEN;
+  advParams.itvl_min     = 0x0020;   /* 20 ms */
+  advParams.itvl_max     = 0x0028;   /* 25 ms */
+  advParams.channel_map  = 7;
 
-  /* ---- self-test: public address, fixed packet ---- */
-  Serial.println("SELFTEST: starting");
-  ble_gap_adv_stop();
-  delay(SETTLE_MS);
-
-  if (ble_gap_adv_set_data(APPLE[0], 31) != 0) {
+#if SELFTEST
+  Serial.println("SELFTEST: public addr, Apple packet");
+  EmitResult r = emitEx(APPLE[0], sizeof(APPLE[0]), false);
+  if (r == EMIT_SETDATA) {
     Serial.println("SELFTEST: set_data FAILED");
     blink(4, 80, 80);
-  } else if (!advStart(BLE_OWN_ADDR_PUBLIC)) {
+  } else if (r == EMIT_START) {
     Serial.println("SELFTEST: adv_start FAILED");
     blink(3, 80, 80);
   } else {
-    delay(500);
-    Serial.printf("SELFTEST: adv_active=%d\n", ble_gap_adv_active());
+    delay(300);
     if (!ble_gap_adv_active()) {
       Serial.println("SELFTEST: not active");
       blink(3, 80, 80);
     } else {
       Serial.println("SELFTEST: PASS - radio transmits");
-      blink(1, 400, 0);
+      blink(1, 300, 0);
     }
+    advStop();
   }
-  ble_gap_adv_stop();
-  delay(SETTLE_MS);
-
-  Serial.printf("base addr %s\n", NimBLEDevice::getAddress().toString().c_str());
+#endif
 }
 
 void loop() {
@@ -216,20 +224,22 @@ void loop() {
 
   if (holdLeft > 0) {
     holdLeft--;
-    emit(lastBuf, lastLen);
+    if (emitEx(lastBuf, lastLen, true) != EMIT_OK) holdLeft = 0;
   } else {
     uint32_t r = esp_random() % 100;
     bool fired = false;
 
 #if ENABLE_APPLE
     if (r < 42) {
-      transmit(APPLE[esp_random() % (sizeof(APPLE) / 31)], 31);
+      transmit(APPLE[esp_random() % (sizeof(APPLE) / sizeof(APPLE[0]))],
+               sizeof(APPLE[0]));
       fired = true;
     }
 #endif
 #if ENABLE_SAMSUNG
     if (!fired && r >= 42 && r < 64) {
-      transmit(SAMSUNG[esp_random() % (sizeof(SAMSUNG) / 31)], 31);
+      transmit(SAMSUNG[esp_random() % (sizeof(SAMSUNG) / sizeof(SAMSUNG[0]))],
+               sizeof(SAMSUNG[0]));
       fired = true;
     }
 #endif
@@ -241,17 +251,18 @@ void loop() {
 #endif
 #if ENABLE_FASTPAIR
     if (!fired) {
-      transmit(FASTPAIR[esp_random() % (sizeof(FASTPAIR) / 7)], 7);
+      transmit(FASTPAIR[esp_random() % (sizeof(FASTPAIR) / sizeof(FASTPAIR[0]))],
+               sizeof(FASTPAIR[0]));
     }
 #endif
   }
 
   if (millis() - lastBeat > 5000) {
     lastBeat = millis();
-    if (DIAG) Serial.printf("ok=%lu fail=%lu\n", g_ok, g_fail);
-    digitalWrite(LED_PIN, HIGH);
+    if (DIAG) Serial.printf("ok=%u fail=%u\n", g_ok, g_fail);
+    ledWrite(true);
   } else {
-    digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+    ledWrite(!digitalRead(LED_PIN) || LED_IS_RGB);  /* toggles each cycle */
   }
 
   delay(CYCLE_MS);
