@@ -11,6 +11,9 @@
  *   5 fast blinks = repeated emit failures while running
  * Serial @115200 carries the same information in detail.
  *
+ * Bring-up order: run with the defaults below, confirm popups, then flip
+ * ADDR_MODE to 1. Only touch USE_TX_POWER after that.
+ *
  * Keep every function signature on builtin types: the .ino preprocessor
  * hoists prototypes above the top of the file.
  */
@@ -33,8 +36,15 @@ void neopixelWrite(uint8_t pin, uint8_t red_val, uint8_t green_val, uint8_t blue
 #define LED_PIN         8
 #define DIAG            1
 #define SELFTEST        1
-#define RANDOMIZE_ADDR  1      /* 0 = fixed public address (most stable)   */
-#define TX_POWER        ESP_PWR_LVL_P9
+
+/* 0 = public address (known good)
+ * 1 = new random address per packet (best popup rate, most HCI traffic)
+ * 2 = one random address at boot, never rotated (middle ground)          */
+#define ADDR_MODE       0
+
+#define USE_TX_POWER    0      /* 1 = call setPower, 0 = controller default */
+#define TX_POWER        ESP_PWR_LVL_P6
+
 #define ENABLE_APPLE    1
 #define ENABLE_SAMSUNG  1
 #define ENABLE_WINDOWS  1
@@ -109,9 +119,9 @@ static uint32_t g_ok = 0, g_fail = 0;
 static uint8_t g_streak = 0;
 static uint8_t g_lastErr = 0;
 
-#define ERR_NONE    0
-#define ERR_SETDATA 1
-#define ERR_START   2
+#define ERR_NONE     0
+#define ERR_SETDATA  1
+#define ERR_START    2
 #define FAULT_STREAK 5
 
 /* ---------- LED ---------- */
@@ -134,6 +144,16 @@ static void blink(uint8_t n, uint16_t onMs, uint16_t offMs) {
   }
 }
 
+/* ---------- address ---------- */
+
+static void setRandomAddr(void) {
+  uint8_t b[6];
+  esp_fill_random(b, 6);
+  b[5] |= 0xC0;                       /* static random address */
+  int rc = ble_hs_id_set_rnd(b);
+  if (rc && DIAG) Serial.printf("id_set_rnd rc=%d\n", rc);
+}
+
 /* ---------- radio ---------- */
 
 static bool advStart(uint8_t ownAddrType) {
@@ -153,21 +173,16 @@ static bool advStop(void) {
 }
 
 /* Set a new packet and (re)start advertising on it. */
-static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
+static bool emitEx(const uint8_t *data, uint8_t len, bool useRandom) {
   g_lastErr = ERR_NONE;
   if (len == 0 || len > 31) { g_lastErr = ERR_SETDATA; return false; }
 
   advStop();          /* set_data returns EBUSY while advertising */
 
-#if RANDOMIZE_ADDR
-  if (allowRandom) {
-    uint8_t b[6];
-    esp_fill_random(b, 6);
-    b[5] |= 0xC0;     /* static random address */
-    if (ble_hs_id_set_rnd(b) != 0 && DIAG) Serial.println("id_set_rnd failed");
-  }
+#if ADDR_MODE == 1
+  if (useRandom) setRandomAddr();
 #else
-  (void)allowRandom;
+  (void)useRandom;
 #endif
 
   int rc = ble_gap_adv_set_data(data, len);
@@ -182,8 +197,8 @@ static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
     return false;
   }
 
-#if RANDOMIZE_ADDR
-  if (allowRandom && advStart(BLE_OWN_ADDR_RANDOM)) { g_ok++; return true; }
+#if ADDR_MODE != 0
+  if (useRandom && advStart(BLE_OWN_ADDR_RANDOM)) { g_ok++; return true; }
 #endif
   if (advStart(BLE_OWN_ADDR_PUBLIC)) { g_ok++; return true; }
 
@@ -196,10 +211,7 @@ static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
 static bool transmit(const uint8_t *data, uint8_t len) {
   memcpy(lastBuf, data, len);
   lastLen = len;
-  if (!emitEx(lastBuf, lastLen, true) && !emitEx(lastBuf, lastLen, true)) {
-    return false;
-  }
-  return true;
+  return emitEx(lastBuf, lastLen, true) || emitEx(lastBuf, lastLen, true);
 }
 
 static void buildSwiftPair(const char *name) {
@@ -236,7 +248,7 @@ static void sendRandomPacket(void) {
 #if ENABLE_WINDOWS
   if (!ok && r >= 64 && r < 90) {
     buildSwiftPair(NAMES[esp_random() % NAME_COUNT]);
-    return;                      /* buildSwiftPair handles its own streak */
+    return;                      /* buildSwiftPair tracks its own streak */
   }
 #endif
 #if ENABLE_FASTPAIR
@@ -264,9 +276,13 @@ void setup() {
   ledWrite(false);
 
   Serial.println("\nboot");
+  Serial.printf("addr_mode=%d tx_power=%d\n", ADDR_MODE, USE_TX_POWER);
 
   NimBLEDevice::init("blespam");
+#if USE_TX_POWER
   NimBLEDevice::setPower(TX_POWER);
+  Serial.println("tx power set");
+#endif
   Serial.printf("init done, ctrl status %d\n", (int)esp_bt_controller_get_status());
 
   while (!ble_hs_synced()) {
@@ -275,7 +291,9 @@ void setup() {
   }
   Serial.println("host synced");
 
-  if (ble_hs_util_ensure_addr(0) != 0) Serial.println("ensure_addr failed");
+#if ADDR_MODE == 2
+  setRandomAddr();
+#endif
   Serial.printf("public addr %s\n", NimBLEDevice::getAddress().toString().c_str());
 
   memset(&advParams, 0, sizeof(advParams));
@@ -301,7 +319,7 @@ void setup() {
       blink(1, 300, 0);
     }
   }
-  holdLeft = 0;   /* let the loop take over from the selftest packet */
+  holdLeft = 0;   /* loop takes over from the selftest packet */
 #endif
 }
 
@@ -309,8 +327,6 @@ void loop() {
   static uint32_t lastBeat = 0;
   static bool beat = false;
 
-  /* Advertising is left running; only touch the radio when the packet
-     changes. That keeps the PDU on air instead of stopping every cycle. */
   if (holdLeft == 0) {
     sendRandomPacket();
     holdLeft = HOLD_CYCLES;
@@ -321,7 +337,8 @@ void loop() {
   beat = !beat;
   if (millis() - lastBeat > 5000) {
     lastBeat = millis();
-    if (DIAG) Serial.printf("ok=%u fail=%u\n", g_ok, g_fail);
+    if (DIAG) Serial.printf("ok=%u fail=%u active=%d\n", g_ok, g_fail,
+                            ble_gap_adv_active());
     ledWrite(true);
   } else {
     ledWrite(beat);
