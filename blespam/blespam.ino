@@ -8,14 +8,11 @@
  *   2 fast blinks = BLE host never synced
  *   3 fast blinks = controller will not start advertising
  *   4 fast blinks = set_data rejected
+ *   5 fast blinks = repeated emit failures while running
  * Serial @115200 carries the same information in detail.
  *
- * GPIO8 on the SuperMini is a WS2812 RGB LED on current boards and a plain
- * active-low LED on older ones. Auto-detected; override with LED_IS_RGB 0/1.
- *
  * Keep every function signature on builtin types: the .ino preprocessor
- * hoists prototypes above the top of the file, so user-defined types in a
- * signature are not yet visible there.
+ * hoists prototypes above the top of the file.
  */
 
 #include <NimBLEDevice.h>
@@ -32,11 +29,12 @@ void neopixelWrite(uint8_t pin, uint8_t red_val, uint8_t green_val, uint8_t blue
 
 /* ================= CONFIG ================= */
 #define CYCLE_MS        25
-#define HOLD_CYCLES     2      /* repeat each packet N cycles */
+#define HOLD_CYCLES     10     /* cycles to keep one packet on air (~250 ms) */
 #define LED_PIN         8
 #define DIAG            1
 #define SELFTEST        1
-#define RANDOMIZE_ADDR  1      /* 0 to isolate the address path   */
+#define RANDOMIZE_ADDR  1      /* 0 = fixed public address (most stable)   */
+#define TX_POWER        ESP_PWR_LVL_P9
 #define ENABLE_APPLE    1
 #define ENABLE_SAMSUNG  1
 #define ENABLE_WINDOWS  1
@@ -57,8 +55,6 @@ void neopixelWrite(uint8_t pin, uint8_t red_val, uint8_t green_val, uint8_t blue
 #ifndef RGB_BRIGHTNESS
   #define RGB_BRIGHTNESS 64
 #endif
-
-static const esp_power_level_t TXP = ESP_PWR_LVL_P9;
 
 /* ---------- packet tables ---------- */
 
@@ -110,11 +106,13 @@ static uint8_t lastBuf[31];
 static uint8_t lastLen = 0;
 static uint8_t holdLeft = 0;
 static uint32_t g_ok = 0, g_fail = 0;
+static uint8_t g_streak = 0;
 static uint8_t g_lastErr = 0;
 
 #define ERR_NONE    0
 #define ERR_SETDATA 1
 #define ERR_START   2
+#define FAULT_STREAK 5
 
 /* ---------- LED ---------- */
 
@@ -144,7 +142,6 @@ static bool advStart(uint8_t ownAddrType) {
   return ble_gap_adv_active() != 0;
 }
 
-/* stop and wait for the controller to actually drop advertising */
 static bool advStop(void) {
   ble_gap_adv_stop();
   uint32_t t0 = millis();
@@ -155,6 +152,7 @@ static bool advStop(void) {
   return true;
 }
 
+/* Set a new packet and (re)start advertising on it. */
 static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
   g_lastErr = ERR_NONE;
   if (len == 0 || len > 31) { g_lastErr = ERR_SETDATA; return false; }
@@ -165,7 +163,7 @@ static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
   if (allowRandom) {
     uint8_t b[6];
     esp_fill_random(b, 6);
-    b[5] |= 0xC0;     /* non-resolvable private address */
+    b[5] |= 0xC0;     /* static random address */
     if (ble_hs_id_set_rnd(b) != 0 && DIAG) Serial.println("id_set_rnd failed");
   }
 #else
@@ -174,7 +172,7 @@ static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
 
   int rc = ble_gap_adv_set_data(data, len);
   if (rc != 0) {
-    advStop();        /* one retry after a hard stop */
+    advStop();
     rc = ble_gap_adv_set_data(data, len);
   }
   if (rc != 0) {
@@ -195,14 +193,13 @@ static bool emitEx(const uint8_t *data, uint8_t len, bool allowRandom) {
   return false;
 }
 
-static void transmit(const uint8_t *data, uint8_t len) {
+static bool transmit(const uint8_t *data, uint8_t len) {
   memcpy(lastBuf, data, len);
   lastLen = len;
   if (!emitEx(lastBuf, lastLen, true) && !emitEx(lastBuf, lastLen, true)) {
-    holdLeft = 0;
-    return;
+    return false;
   }
-  holdLeft = HOLD_CYCLES > 1 ? (HOLD_CYCLES - 1) : 0;
+  return true;
 }
 
 static void buildSwiftPair(const char *name) {
@@ -216,7 +213,45 @@ static void buildSwiftPair(const char *name) {
   pktBuf[5] = 0x00;
   pktBuf[6] = 0x80;
   memcpy(pktBuf + 7, name, n);
-  transmit(pktBuf, 7 + n);
+  if (transmit(pktBuf, 7 + n)) { g_streak = 0; }
+  else if (++g_streak >= FAULT_STREAK) { g_streak = 0; blink(5, 60, 60); }
+}
+
+static void sendRandomPacket(void) {
+  uint32_t r = esp_random() % 100;
+  bool ok = false;
+
+#if ENABLE_APPLE
+  if (r < 42) {
+    ok = transmit(APPLE[esp_random() % (sizeof(APPLE) / sizeof(APPLE[0]))],
+                  sizeof(APPLE[0]));
+  }
+#endif
+#if ENABLE_SAMSUNG
+  if (!ok && r >= 42 && r < 64) {
+    ok = transmit(SAMSUNG[esp_random() % (sizeof(SAMSUNG) / sizeof(SAMSUNG[0]))],
+                  sizeof(SAMSUNG[0]));
+  }
+#endif
+#if ENABLE_WINDOWS
+  if (!ok && r >= 64 && r < 90) {
+    buildSwiftPair(NAMES[esp_random() % NAME_COUNT]);
+    return;                      /* buildSwiftPair handles its own streak */
+  }
+#endif
+#if ENABLE_FASTPAIR
+  if (!ok && r >= 90) {
+    ok = transmit(FASTPAIR[esp_random() % (sizeof(FASTPAIR) / sizeof(FASTPAIR[0]))],
+                  sizeof(FASTPAIR[0]));
+  }
+#endif
+
+  if (ok) {
+    g_streak = 0;
+  } else if (++g_streak >= FAULT_STREAK) {
+    g_streak = 0;
+    blink(5, 60, 60);
+  }
 }
 
 /* ---------- lifecycle ---------- */
@@ -231,7 +266,7 @@ void setup() {
   Serial.println("\nboot");
 
   NimBLEDevice::init("blespam");
-  NimBLEDevice::setPower(TXP);
+  NimBLEDevice::setPower(TX_POWER);
   Serial.printf("init done, ctrl status %d\n", (int)esp_bt_controller_get_status());
 
   while (!ble_hs_synced()) {
@@ -265,55 +300,31 @@ void setup() {
       Serial.println("SELFTEST: PASS - radio transmits");
       blink(1, 300, 0);
     }
-    advStop();
   }
+  holdLeft = 0;   /* let the loop take over from the selftest packet */
 #endif
 }
 
 void loop() {
   static uint32_t lastBeat = 0;
+  static bool beat = false;
 
-  if (holdLeft > 0) {
-    holdLeft--;
-    if (!emitEx(lastBuf, lastLen, true)) holdLeft = 0;
+  /* Advertising is left running; only touch the radio when the packet
+     changes. That keeps the PDU on air instead of stopping every cycle. */
+  if (holdLeft == 0) {
+    sendRandomPacket();
+    holdLeft = HOLD_CYCLES;
   } else {
-    uint32_t r = esp_random() % 100;
-    bool fired = false;
-
-#if ENABLE_APPLE
-    if (r < 42) {
-      transmit(APPLE[esp_random() % (sizeof(APPLE) / sizeof(APPLE[0]))],
-               sizeof(APPLE[0]));
-      fired = true;
-    }
-#endif
-#if ENABLE_SAMSUNG
-    if (!fired && r >= 42 && r < 64) {
-      transmit(SAMSUNG[esp_random() % (sizeof(SAMSUNG) / sizeof(SAMSUNG[0]))],
-               sizeof(SAMSUNG[0]));
-      fired = true;
-    }
-#endif
-#if ENABLE_WINDOWS
-    if (!fired && r >= 64 && r < 90) {
-      buildSwiftPair(NAMES[esp_random() % NAME_COUNT]);
-      fired = true;
-    }
-#endif
-#if ENABLE_FASTPAIR
-    if (!fired) {
-      transmit(FASTPAIR[esp_random() % (sizeof(FASTPAIR) / sizeof(FASTPAIR[0]))],
-               sizeof(FASTPAIR[0]));
-    }
-#endif
+    holdLeft--;
   }
 
+  beat = !beat;
   if (millis() - lastBeat > 5000) {
     lastBeat = millis();
     if (DIAG) Serial.printf("ok=%u fail=%u\n", g_ok, g_fail);
     ledWrite(true);
   } else {
-    ledWrite(!digitalRead(LED_PIN) || LED_IS_RGB);
+    ledWrite(beat);
   }
 
   delay(CYCLE_MS);
